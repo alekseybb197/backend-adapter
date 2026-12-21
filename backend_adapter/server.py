@@ -5,6 +5,7 @@ requests to the configured OpenAI-compatible backend(s).
 """
 
 import contextlib
+import http.client
 import http.server
 import json
 import sys
@@ -13,6 +14,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Iterator
+from typing import Any
 
 from . import config, model_usage, routing, session_log, session_registry, session_settings
 from .config import (
@@ -62,6 +65,54 @@ from .streaming import (
     stream_openai_to_anthropic,
 )
 from .tracer import _lookup_tool_use_name, _lookup_tool_use_producer, _trace
+
+
+class _BackendAttempts:
+    """Бюджет ретраев на адрес; переход только после транспортного сбоя или HTTP-ретраев."""
+
+    def __init__(self, cfg: dict, path: str) -> None:
+        self.bases = config.backend_bases(cfg)
+        self.name = cfg["name"]
+        self.path = path
+        self.headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {cfg['key']}",
+            "Connection": "keep-alive",
+        }
+        self.total = 0
+        self.index = 0
+        self.advance = False
+        self.url = self.bases[0].rstrip("/") + path
+
+    def __iter__(self) -> Iterator[int]:
+        for index, base in enumerate(self.bases):
+            self.index = index
+            self.advance = False
+            self.url = base.rstrip("/") + self.path
+            for attempt in range(1, ADAPTER_RETRY + 1):
+                self.total += 1
+                yield attempt
+                if self.advance:
+                    break
+            if not self.advance:
+                return
+
+    def open(self, body: bytes) -> Any:
+        req = urllib.request.Request(self.url, data=body, headers=self.headers, method="POST")
+        try:
+            resp = urllib.request.urlopen(req, context=SSL_CTX, timeout=ADAPTER_TIMEOUT)
+        except urllib.error.HTTPError:
+            config.set_active_base(self.name, self.bases[self.index])
+            raise
+        except (OSError, http.client.RemoteDisconnected):
+            self.advance = self.index + 1 < len(self.bases)
+            raise
+        config.set_active_base(self.name, self.bases[self.index])
+        return resp
+
+    @property
+    def retries_used(self) -> int:
+        return max(0, self.total - 1)
 
 
 class QuietThreadingHTTPServer(http.server.ThreadingHTTPServer):
@@ -834,23 +885,11 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                 )
                 if logging_enabled(session_id):
                     write_debug_json(session_id, "OPENAI_BODY", anthropic_req)
-                backend_url = backend_cfg["base"].rstrip("/") + routing.INPUT_PATHS[out_fmt_val]
-                backend_key_val = backend_cfg["key"]
+                attempts = _BackendAttempts(backend_cfg, routing.INPUT_PATHS[out_fmt_val])
                 # Санитайзер max_tokens для passthrough-ветки (E→E): даже при
                 # дословной передаче нужно защитить upstream от пробинга с max_tokens=1.
                 sanitize_max_tokens(anthropic_req, req_id)
                 out_body = json.dumps(anthropic_req, ensure_ascii=False).encode()
-                _dr(req_id, f"[BACKEND_URL] {backend_url}")
-                req = urllib.request.Request(
-                    backend_url,
-                    data=out_body,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {backend_key_val}",
-                        "Connection": "keep-alive",
-                    },
-                    method="POST",
-                )
 
                 if stream_requested:
                     # === Passthrough-стрим (SSE-релей E→E) ===
@@ -875,8 +914,10 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                     # ADAPTER_RETRY расходуется), но подъёмов не больше
                     # ADAPTER_REASONING_RETRY — см. комментарий в config.
                     pt_reasoning_bumps = 0
-                    for attempt in range(1, ADAPTER_RETRY + 1):
+                    for attempt in attempts:
+                        opening = False
                         try:
+                            _dr(req_id, f"[BACKEND_URL] {attempts.url}")
                             _dr(
                                 req_id,
                                 f"[FETCH] (passthrough stream) Attempt {attempt}/{ADAPTER_RETRY}, "
@@ -886,15 +927,16 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                 session_id,
                                 req_id,
                                 "backend_attempt",
+                                backend_url=attempts.url,
                                 attempt=attempt,
                                 timeout=ADAPTER_TIMEOUT,
                                 streaming=True,
                                 passthrough=is_passthrough,
                             )
                             t0 = time.time()
-                            resp = urllib.request.urlopen(
-                                req, context=SSL_CTX, timeout=ADAPTER_TIMEOUT
-                            )
+                            opening = True
+                            resp = attempts.open(out_body)
+                            opening = False
                             _dr(
                                 req_id,
                                 f"[FETCH] (passthrough stream) Заголовки получены за "
@@ -904,6 +946,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                 session_id,
                                 req_id,
                                 "backend_result",
+                                backend_url=attempts.url,
                                 attempt=attempt,
                                 ok=True,
                                 status=resp.status,
@@ -929,7 +972,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                 req_id,
                                 "request_end",
                                 http_status=200,
-                                retries_used=attempt - 1,
+                                retries_used=attempts.retries_used,
                                 total_elapsed_ms=int((time.time() - req_t0) * 1000),
                                 streamed=True,
                                 passthrough=is_passthrough,
@@ -952,6 +995,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                 session_id,
                                 req_id,
                                 "backend_result",
+                                backend_url=attempts.url,
                                 attempt=attempt,
                                 ok=False,
                                 status=e.code,
@@ -979,61 +1023,68 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                 # out_body обновляем — .err зафиксирует тело
                                 # последней попытки.
                                 out_body = json.dumps(anthropic_req, ensure_ascii=False).encode()
-                                req.data = out_body
                                 continue
                             # HTTP-ошибки (4xx) retry не делаем, кроме 429/503/504
                             if e.code not in (429, 502, 503, 504):
                                 break
-                            if attempt < ADAPTER_RETRY:
+                            if attempt == ADAPTER_RETRY:
+                                attempts.advance = True
+                            else:
                                 delay = 2**attempt
                                 _dr(req_id, f"[RETRY] Waiting {delay}s...")
                                 time.sleep(delay)
 
-                        except TimeoutError as e:
-                            _dr(
-                                req_id,
-                                f"[TIMEOUT] Attempt {attempt}/{ADAPTER_RETRY} timed out after "
-                                f"{ADAPTER_TIMEOUT}s",
-                            )
-                            _trace(
-                                session_id,
-                                req_id,
-                                "backend_result",
-                                attempt=attempt,
-                                ok=False,
-                                status="timeout",
-                                error=str(e),
-                            )
-                            pt_stream_error = ("timeout", str(e))
-                            if attempt < ADAPTER_RETRY:
-                                delay = 2**attempt
-                                _dr(req_id, f"[RETRY] Waiting {delay}s before next attempt...")
-                                time.sleep(delay)
-
-                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
-                            # Клиент отвалился сам (по своим причинам, не по
-                            # нашей вине) прямо во время релея -- как и в
-                            # convert-стрим-ветке, это не ошибка адаптера и
-                            # логировать полный traceback не нужно.
-                            _dr(
-                                req_id,
-                                f"[CLIENT_GONE] {type(e).__name__} while streaming: "
-                                "client disconnected",
-                            )
-                            _trace(
-                                session_id,
-                                req_id,
-                                "request_end",
-                                http_status=None,
-                                retries_used=attempt - 1,
-                                total_elapsed_ms=int((time.time() - req_t0) * 1000),
-                                streamed=True,
-                                client_gone=True,
-                                passthrough=is_passthrough,
-                            )
-                            return
-
                         except Exception as e:
+                            if (
+                                isinstance(
+                                    e,
+                                    (BrokenPipeError, ConnectionResetError, ConnectionAbortedError),
+                                )
+                                and not opening
+                            ):
+                                # Клиент отвалился сам (по своим причинам, не по
+                                # нашей вине) прямо во время релея -- как и в
+                                # convert-стрим-ветке, это не ошибка адаптера и
+                                # логировать полный traceback не нужно.
+                                _dr(
+                                    req_id,
+                                    f"[CLIENT_GONE] {type(e).__name__} while streaming: "
+                                    "client disconnected",
+                                )
+                                _trace(
+                                    session_id,
+                                    req_id,
+                                    "request_end",
+                                    http_status=None,
+                                    retries_used=attempts.retries_used,
+                                    total_elapsed_ms=int((time.time() - req_t0) * 1000),
+                                    streamed=True,
+                                    client_gone=True,
+                                    passthrough=is_passthrough,
+                                )
+                                return
+                            if isinstance(e, TimeoutError) and not pt_started:
+                                _dr(
+                                    req_id,
+                                    f"[TIMEOUT] Attempt {attempt}/{ADAPTER_RETRY} timed out after "
+                                    f"{ADAPTER_TIMEOUT}s",
+                                )
+                                _trace(
+                                    session_id,
+                                    req_id,
+                                    "backend_result",
+                                    backend_url=attempts.url,
+                                    attempt=attempt,
+                                    ok=False,
+                                    status="timeout",
+                                    error=str(e),
+                                )
+                                pt_stream_error = ("timeout", str(e))
+                                if not attempts.advance and attempt < ADAPTER_RETRY:
+                                    delay = 2**attempt
+                                    _dr(req_id, f"[RETRY] Waiting {delay}s before next attempt...")
+                                    time.sleep(delay)
+                                continue
                             _dr(
                                 req_id,
                                 f"[FETCH_ERR] Attempt {attempt}/{ADAPTER_RETRY}: "
@@ -1043,6 +1094,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                 session_id,
                                 req_id,
                                 "backend_result",
+                                backend_url=attempts.url,
                                 attempt=attempt,
                                 ok=False,
                                 status="error",
@@ -1064,7 +1116,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                     req_id,
                                     "request_end",
                                     http_status=200,
-                                    retries_used=attempt - 1,
+                                    retries_used=attempts.retries_used,
                                     total_elapsed_ms=int((time.time() - req_t0) * 1000),
                                     streamed=True,
                                     failed_mid_stream=True,
@@ -1078,7 +1130,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                     session_id,
                                     req_id,
                                     final_status=200,
-                                    backend_url=backend_url,
+                                    backend_url=attempts.url,
                                     model=model,
                                     out_body=out_body,
                                     err_body=f"mid-stream abort: {type(e).__name__}: {e}",
@@ -1087,7 +1139,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                     getattr(_req_ctx, "session_key", None)
                                 )
                                 return
-                            if attempt < ADAPTER_RETRY:
+                            if not attempts.advance and attempt < ADAPTER_RETRY:
                                 delay = 2**attempt
                                 _dr(req_id, f"[RETRY] Waiting {delay}s...")
                                 time.sleep(delay)
@@ -1101,11 +1153,13 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         if code == "timeout":
                             _dr(
                                 req_id,
-                                f"[FAIL] All {ADAPTER_RETRY} attempts timed out. Returning 504.",
+                                "[FAIL] Last attempt timed out. Returning 504.",
                             )
                             self._send_json(
                                 504,
-                                {"error": f"Gateway timeout after {ADAPTER_RETRY} attempts: {msg}"},
+                                {
+                                    "error": f"Gateway timeout after {attempts.total} attempts: {msg}"
+                                },
                             )
                             final_status = 504
                         elif isinstance(code, int):
@@ -1115,12 +1169,12 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         else:
                             _dr(
                                 req_id,
-                                f"[FAIL] Returning 502 after {ADAPTER_RETRY} attempts.",
+                                f"[FAIL] Returning 502 after {attempts.total} attempts.",
                             )
                             self._send_json(
                                 502,
                                 {
-                                    "error": f"Backend unavailable after {ADAPTER_RETRY} attempts: {msg}"
+                                    "error": f"Backend unavailable after {attempts.total} attempts: {msg}"
                                 },
                             )
                             final_status = 502
@@ -1129,7 +1183,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             req_id,
                             "request_end",
                             http_status=final_status,
-                            retries_used=ADAPTER_RETRY,
+                            retries_used=attempts.total,
                             total_elapsed_ms=int((time.time() - req_t0) * 1000),
                             failed=True,
                             streamed=True,
@@ -1144,7 +1198,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             final_status=final_status,
-                            backend_url=backend_url,
+                            backend_url=attempts.url,
                             model=model,
                             out_body=out_body,
                             err_body=msg,
@@ -1163,8 +1217,9 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                 # Счётчик подъёмов max_tokens под reasoning_budget_exhausted
                 # (v0.9.9): отдельный от ADAPTER_RETRY (см. комментарий в config).
                 pt_reasoning_bumps = 0
-                for attempt in range(1, ADAPTER_RETRY + 1):
+                for attempt in attempts:
                     try:
+                        _dr(req_id, f"[BACKEND_URL] {attempts.url}")
                         _dr(
                             req_id,
                             f"[FETCH] (passthrough) Attempt {attempt}/{ADAPTER_RETRY}, "
@@ -1174,12 +1229,13 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             "backend_attempt",
+                            backend_url=attempts.url,
                             attempt=attempt,
                             timeout=ADAPTER_TIMEOUT,
                             passthrough=is_passthrough,
                         )
                         t0 = time.time()
-                        resp = urllib.request.urlopen(req, context=SSL_CTX, timeout=ADAPTER_TIMEOUT)
+                        resp = attempts.open(out_body)
                         raw = resp.read()
                         elapsed = time.time() - t0
                         _dr(
@@ -1194,6 +1250,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             "backend_result",
+                            backend_url=attempts.url,
                             attempt=attempt,
                             ok=True,
                             status=resp.status,
@@ -1233,7 +1290,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             req_id,
                             "request_end",
                             http_status=resp.status,
-                            retries_used=attempt - 1,
+                            retries_used=attempts.retries_used,
                             total_elapsed_ms=int((time.time() - req_t0) * 1000),
                             passthrough=is_passthrough,
                         )
@@ -1255,6 +1312,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             "backend_result",
+                            backend_url=attempts.url,
                             attempt=attempt,
                             ok=False,
                             status=e.code,
@@ -1270,12 +1328,13 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         ):
                             pt_reasoning_bumps += 1
                             out_body = json.dumps(anthropic_req, ensure_ascii=False).encode()
-                            req.data = out_body
                             continue
                         # HTTP-ошибки (4xx) retry не делаем, кроме 429/503/504
                         if e.code not in (429, 502, 503, 504):
                             break
-                        if attempt < ADAPTER_RETRY:
+                        if attempt == ADAPTER_RETRY:
+                            attempts.advance = True
+                        else:
                             delay = 2**attempt
                             _dr(req_id, f"[RETRY] Waiting {delay}s...")
                             time.sleep(delay)
@@ -1289,13 +1348,14 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             "backend_result",
+                            backend_url=attempts.url,
                             attempt=attempt,
                             ok=False,
                             status="timeout",
                             error=str(e),
                         )
                         pt_last_error = ("timeout", str(e))
-                        if attempt < ADAPTER_RETRY:
+                        if not attempts.advance and attempt < ADAPTER_RETRY:
                             delay = 2**attempt
                             _dr(req_id, f"[RETRY] Waiting {delay}s before next attempt...")
                             time.sleep(delay)
@@ -1309,13 +1369,14 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             "backend_result",
+                            backend_url=attempts.url,
                             attempt=attempt,
                             ok=False,
                             status="error",
                             error=f"{type(e).__name__}: {e}",
                         )
                         pt_last_error = ("error", str(e))
-                        if attempt < ADAPTER_RETRY:
+                        if not attempts.advance and attempt < ADAPTER_RETRY:
                             delay = 2**attempt
                             _dr(req_id, f"[RETRY] Waiting {delay}s...")
                             time.sleep(delay)
@@ -1324,11 +1385,10 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                 if pt_last_error:
                     code, msg = pt_last_error
                     if code == "timeout":
-                        _dr(
-                            req_id, f"[FAIL] All {ADAPTER_RETRY} attempts timed out. Returning 504."
-                        )
+                        _dr(req_id, "[FAIL] Last attempt timed out. Returning 504.")
                         self._send_json(
-                            504, {"error": f"Gateway timeout after {ADAPTER_RETRY} attempts: {msg}"}
+                            504,
+                            {"error": f"Gateway timeout after {attempts.total} attempts: {msg}"},
                         )
                         final_status = 504
                     elif isinstance(code, int):
@@ -1336,10 +1396,12 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         self._send_json(code, {"error": f"Backend error: {msg}"})
                         final_status = code
                     else:
-                        _dr(req_id, f"[FAIL] Returning 502 after {ADAPTER_RETRY} attempts.")
+                        _dr(req_id, f"[FAIL] Returning 502 after {attempts.total} attempts.")
                         self._send_json(
                             502,
-                            {"error": f"Backend unavailable after {ADAPTER_RETRY} attempts: {msg}"},
+                            {
+                                "error": f"Backend unavailable after {attempts.total} attempts: {msg}"
+                            },
                         )
                         final_status = 502
                     _trace(
@@ -1347,7 +1409,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         req_id,
                         "request_end",
                         http_status=final_status,
-                        retries_used=ADAPTER_RETRY,
+                        retries_used=attempts.total,
                         total_elapsed_ms=int((time.time() - req_t0) * 1000),
                         failed=True,
                         passthrough=is_passthrough,
@@ -1356,7 +1418,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         session_id,
                         req_id,
                         final_status=final_status,
-                        backend_url=backend_url,
+                        backend_url=attempts.url,
                         model=model,
                         out_body=out_body,
                         err_body=msg,
@@ -1457,19 +1519,8 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                 if logging_enabled(session_id):
                     write_debug_json(session_id, "OPENAI_BODY", r_openai_body)
 
-                r_backend_url = backend_cfg["base"].rstrip("/") + "/v1/chat/completions"
-                r_backend_key = backend_cfg["key"]
+                attempts = _BackendAttempts(backend_cfg, "/v1/chat/completions")
                 r_out_body = json.dumps(r_openai_body, ensure_ascii=False).encode()
-                r_req = urllib.request.Request(
-                    r_backend_url,
-                    data=r_out_body,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {r_backend_key}",
-                        "Connection": "keep-alive",
-                    },
-                    method="POST",
-                )
 
                 if r_stream_requested:
                     r_last_error: tuple[int | str, str] | None = None
@@ -1477,8 +1528,10 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                     # Счётчик подъёмов max_tokens под reasoning_budget_exhausted
                     # (v0.9.9), отдельный от ADAPTER_RETRY.
                     r_reasoning_bumps = 0
-                    for attempt in range(1, ADAPTER_RETRY + 1):
+                    for attempt in attempts:
+                        opening = False
                         try:
+                            _dr(req_id, f"[BACKEND_URL] {attempts.url}")
                             _dr(
                                 req_id,
                                 f"[FETCH] (responses->completions stream) Attempt "
@@ -1488,14 +1541,15 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                 session_id,
                                 req_id,
                                 "backend_attempt",
+                                backend_url=attempts.url,
                                 attempt=attempt,
                                 timeout=ADAPTER_TIMEOUT,
                                 streaming=True,
                             )
                             t0 = time.time()
-                            resp = urllib.request.urlopen(
-                                r_req, context=SSL_CTX, timeout=ADAPTER_TIMEOUT
-                            )
+                            opening = True
+                            resp = attempts.open(r_out_body)
+                            opening = False
                             _dr(
                                 req_id,
                                 f"[FETCH] Заголовки получены за {time.time() - t0:.1f}s, "
@@ -1505,6 +1559,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                 session_id,
                                 req_id,
                                 "backend_result",
+                                backend_url=attempts.url,
                                 attempt=attempt,
                                 ok=True,
                                 status=resp.status,
@@ -1521,7 +1576,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                 req_id,
                                 approx_prompt_chars=r_approx_prompt_chars,
                                 out_body=r_out_body,
-                                backend_url=r_backend_url,
+                                backend_url=attempts.url,
                             )
                             if r_usage.get("prompt_tokens") or r_usage.get("completion_tokens"):
                                 usage_tokens["input"] += int(r_usage.get("prompt_tokens") or 0)
@@ -1532,7 +1587,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                 req_id,
                                 "request_end",
                                 http_status=200,
-                                retries_used=attempt - 1,
+                                retries_used=attempts.retries_used,
                                 total_elapsed_ms=int((time.time() - req_t0) * 1000),
                                 streamed=True,
                             )
@@ -1554,6 +1609,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                 session_id,
                                 req_id,
                                 "backend_result",
+                                backend_url=attempts.url,
                                 attempt=attempt,
                                 ok=False,
                                 status=e.code,
@@ -1571,54 +1627,61 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             ):
                                 r_reasoning_bumps += 1
                                 r_out_body = json.dumps(r_openai_body, ensure_ascii=False).encode()
-                                r_req.data = r_out_body
                                 continue
                             if e.code not in (429, 502, 503, 504):
                                 break
-                            if attempt < ADAPTER_RETRY:
+                            if attempt == ADAPTER_RETRY:
+                                attempts.advance = True
+                            else:
                                 delay = 2**attempt
                                 _dr(req_id, f"[RETRY] Waiting {delay}s...")
                                 time.sleep(delay)
 
-                        except TimeoutError as e:
-                            _dr(
-                                req_id,
-                                f"[TIMEOUT] Attempt {attempt}/{ADAPTER_RETRY} timed out after "
-                                f"{ADAPTER_TIMEOUT}s",
-                            )
-                            _trace(
-                                session_id,
-                                req_id,
-                                "backend_result",
-                                attempt=attempt,
-                                ok=False,
-                                status="timeout",
-                                error=str(e),
-                            )
-                            r_last_error = ("timeout", str(e))
-                            if attempt < ADAPTER_RETRY:
-                                delay = 2**attempt
-                                _dr(req_id, f"[RETRY] Waiting {delay}s before next attempt...")
-                                time.sleep(delay)
-
-                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
-                            _dr(
-                                req_id,
-                                f"[CLIENT_GONE] {type(e).__name__} while streaming: client disconnected",
-                            )
-                            _trace(
-                                session_id,
-                                req_id,
-                                "request_end",
-                                http_status=None,
-                                retries_used=attempt - 1,
-                                total_elapsed_ms=int((time.time() - req_t0) * 1000),
-                                streamed=True,
-                                client_gone=True,
-                            )
-                            return
-
                         except Exception as e:
+                            if (
+                                isinstance(
+                                    e,
+                                    (BrokenPipeError, ConnectionResetError, ConnectionAbortedError),
+                                )
+                                and not opening
+                            ):
+                                _dr(
+                                    req_id,
+                                    f"[CLIENT_GONE] {type(e).__name__} while streaming: client disconnected",
+                                )
+                                _trace(
+                                    session_id,
+                                    req_id,
+                                    "request_end",
+                                    http_status=None,
+                                    retries_used=attempts.retries_used,
+                                    total_elapsed_ms=int((time.time() - req_t0) * 1000),
+                                    streamed=True,
+                                    client_gone=True,
+                                )
+                                return
+                            if isinstance(e, TimeoutError) and not r_started:
+                                _dr(
+                                    req_id,
+                                    f"[TIMEOUT] Attempt {attempt}/{ADAPTER_RETRY} timed out after "
+                                    f"{ADAPTER_TIMEOUT}s",
+                                )
+                                _trace(
+                                    session_id,
+                                    req_id,
+                                    "backend_result",
+                                    backend_url=attempts.url,
+                                    attempt=attempt,
+                                    ok=False,
+                                    status="timeout",
+                                    error=str(e),
+                                )
+                                r_last_error = ("timeout", str(e))
+                                if not attempts.advance and attempt < ADAPTER_RETRY:
+                                    delay = 2**attempt
+                                    _dr(req_id, f"[RETRY] Waiting {delay}s before next attempt...")
+                                    time.sleep(delay)
+                                continue
                             _dr(
                                 req_id,
                                 f"[FETCH_ERR] Attempt {attempt}/{ADAPTER_RETRY}: {type(e).__name__}: {e}",
@@ -1627,6 +1690,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                 session_id,
                                 req_id,
                                 "backend_result",
+                                backend_url=attempts.url,
                                 attempt=attempt,
                                 ok=False,
                                 status="error",
@@ -1643,7 +1707,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                     req_id,
                                     "request_end",
                                     http_status=200,
-                                    retries_used=attempt - 1,
+                                    retries_used=attempts.retries_used,
                                     total_elapsed_ms=int((time.time() - req_t0) * 1000),
                                     streamed=True,
                                     failed_mid_stream=True,
@@ -1654,7 +1718,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                     session_id,
                                     req_id,
                                     final_status=200,
-                                    backend_url=r_backend_url,
+                                    backend_url=attempts.url,
                                     model=model,
                                     out_body=r_out_body,
                                     err_body=f"mid-stream abort: {type(e).__name__}: {e}",
@@ -1663,7 +1727,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                     getattr(_req_ctx, "session_key", None)
                                 )
                                 return
-                            if attempt < ADAPTER_RETRY:
+                            if not attempts.advance and attempt < ADAPTER_RETRY:
                                 delay = 2**attempt
                                 _dr(req_id, f"[RETRY] Waiting {delay}s...")
                                 time.sleep(delay)
@@ -1673,7 +1737,9 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         if code == "timeout":
                             self._send_json(
                                 504,
-                                {"error": f"Gateway timeout after {ADAPTER_RETRY} attempts: {msg}"},
+                                {
+                                    "error": f"Gateway timeout after {attempts.total} attempts: {msg}"
+                                },
                             )
                             final_status = 504
                         elif isinstance(code, int):
@@ -1683,7 +1749,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             self._send_json(
                                 502,
                                 {
-                                    "error": f"Backend unavailable after {ADAPTER_RETRY} attempts: {msg}"
+                                    "error": f"Backend unavailable after {attempts.total} attempts: {msg}"
                                 },
                             )
                             final_status = 502
@@ -1692,7 +1758,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             req_id,
                             "request_end",
                             http_status=final_status,
-                            retries_used=ADAPTER_RETRY,
+                            retries_used=attempts.total,
                             total_elapsed_ms=int((time.time() - req_t0) * 1000),
                             failed=True,
                             streamed=True,
@@ -1701,7 +1767,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             final_status=final_status,
-                            backend_url=r_backend_url,
+                            backend_url=attempts.url,
                             model=model,
                             out_body=r_out_body,
                             err_body=msg,
@@ -1712,8 +1778,9 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                 r_last_error = None
                 # Счётчик подъёмов max_tokens (v0.9.9), отдельный от ADAPTER_RETRY.
                 r_reasoning_bumps = 0
-                for attempt in range(1, ADAPTER_RETRY + 1):
+                for attempt in attempts:
                     try:
+                        _dr(req_id, f"[BACKEND_URL] {attempts.url}")
                         _dr(
                             req_id,
                             f"[FETCH] Attempt {attempt}/{ADAPTER_RETRY}, timeout={ADAPTER_TIMEOUT}s",
@@ -1722,13 +1789,12 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             "backend_attempt",
+                            backend_url=attempts.url,
                             attempt=attempt,
                             timeout=ADAPTER_TIMEOUT,
                         )
                         t0 = time.time()
-                        resp = urllib.request.urlopen(
-                            r_req, context=SSL_CTX, timeout=ADAPTER_TIMEOUT
-                        )
+                        resp = attempts.open(r_out_body)
                         raw = resp.read()
                         elapsed = time.time() - t0
                         _dr(
@@ -1741,6 +1807,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             "backend_result",
+                            backend_url=attempts.url,
                             attempt=attempt,
                             ok=True,
                             status=resp.status,
@@ -1762,7 +1829,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             req_id,
                             "request_end",
                             http_status=200,
-                            retries_used=attempt - 1,
+                            retries_used=attempts.retries_used,
                             total_elapsed_ms=int((time.time() - req_t0) * 1000),
                             streamed=False,
                         )
@@ -1783,6 +1850,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             "backend_result",
+                            backend_url=attempts.url,
                             attempt=attempt,
                             ok=False,
                             status=e.code,
@@ -1798,11 +1866,12 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         ):
                             r_reasoning_bumps += 1
                             r_out_body = json.dumps(r_openai_body, ensure_ascii=False).encode()
-                            r_req.data = r_out_body
                             continue
                         if e.code not in (429, 502, 503, 504):
                             break
-                        if attempt < ADAPTER_RETRY:
+                        if attempt == ADAPTER_RETRY:
+                            attempts.advance = True
+                        else:
                             time.sleep(2**attempt)
                     except TimeoutError as e:
                         _dr(req_id, f"[TIMEOUT] Attempt {attempt}/{ADAPTER_RETRY} timed out")
@@ -1810,13 +1879,14 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             "backend_result",
+                            backend_url=attempts.url,
                             attempt=attempt,
                             ok=False,
                             status="timeout",
                             error=str(e),
                         )
                         r_last_error = ("timeout", str(e))
-                        if attempt < ADAPTER_RETRY:
+                        if not attempts.advance and attempt < ADAPTER_RETRY:
                             time.sleep(2**attempt)
                     except Exception as e:
                         _dr(
@@ -1827,13 +1897,14 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             "backend_result",
+                            backend_url=attempts.url,
                             attempt=attempt,
                             ok=False,
                             status="error",
                             error=f"{type(e).__name__}: {e}",
                         )
                         r_last_error = ("error", str(e))
-                        if attempt < ADAPTER_RETRY:
+                        if not attempts.advance and attempt < ADAPTER_RETRY:
                             time.sleep(2**attempt)
 
                 # Все попытки исчерпаны — как соседние ветки: 504/код/502.
@@ -1843,7 +1914,8 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                     code, msg = r_last_error
                     if code == "timeout":
                         self._send_json(
-                            504, {"error": f"Gateway timeout after {ADAPTER_RETRY} attempts: {msg}"}
+                            504,
+                            {"error": f"Gateway timeout after {attempts.total} attempts: {msg}"},
                         )
                         final_status = 504
                     elif isinstance(code, int):
@@ -1852,13 +1924,16 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                     else:
                         self._send_json(
                             502,
-                            {"error": f"Backend unavailable after {ADAPTER_RETRY} attempts: {msg}"},
+                            {
+                                "error": f"Backend unavailable after {attempts.total} attempts: {msg}"
+                            },
                         )
                         final_status = 502
                 else:
-                    msg = f"Backend unavailable after {ADAPTER_RETRY} attempts"
+                    msg = f"Backend unavailable after {attempts.total} attempts"
                     self._send_json(
-                        502, {"error": f"Backend unavailable after {ADAPTER_RETRY} attempts: {msg}"}
+                        502,
+                        {"error": f"Backend unavailable after {attempts.total} attempts: {msg}"},
                     )
                     final_status = 502
                 _trace(
@@ -1866,7 +1941,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                     req_id,
                     "request_end",
                     http_status=final_status,
-                    retries_used=ADAPTER_RETRY,
+                    retries_used=attempts.total,
                     total_elapsed_ms=int((time.time() - req_t0) * 1000),
                     failed=True,
                     streamed=False,
@@ -1875,7 +1950,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                     session_id,
                     req_id,
                     final_status=final_status,
-                    backend_url=r_backend_url,
+                    backend_url=attempts.url,
                     model=model,
                     out_body=r_out_body,
                     err_body=msg,
@@ -2074,8 +2149,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
             # Тело сериализуется ОДИН раз в out_body (раньше — инлайн в
             # Request.data): те же байты переиспользуются всеми retry-
             # попытками.
-            backend_url = backend_cfg["base"].rstrip("/") + "/v1/chat/completions"
-            backend_key_val = backend_cfg["key"]
+            attempts = _BackendAttempts(backend_cfg, "/v1/chat/completions")
             out_body = json.dumps(openai_body, ensure_ascii=False).encode()
             if not system_ok:
                 # WARN-событие инварианта конвертации — в .err-файл сессии
@@ -2088,21 +2162,11 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                 write_warn_file(
                     session_id,
                     req_id,
-                    backend_url=backend_url,
+                    backend_url=attempts.url,
                     model=model,
                     out_body=out_body,
                     warn_body=f"First message is NOT system: {warn_role}",
                 )
-            req = urllib.request.Request(
-                backend_url,
-                data=out_body,
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {backend_key_val}",
-                    "Connection": "keep-alive",
-                },
-                method="POST",
-            )
 
             if stream_requested:
                 # === Потоковая ветка ===
@@ -2122,8 +2186,10 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                 # Счётчик подъёмов max_tokens под reasoning_budget_exhausted
                 # (v0.9.9), отдельный от ADAPTER_RETRY.
                 reasoning_bumps = 0
-                for attempt in range(1, ADAPTER_RETRY + 1):
+                for attempt in attempts:
+                    opening = False
                     try:
+                        _dr(req_id, f"[BACKEND_URL] {attempts.url}")
                         _dr(
                             req_id,
                             f"[FETCH] (stream) Attempt {attempt}/{ADAPTER_RETRY}, timeout={ADAPTER_TIMEOUT}s",
@@ -2132,12 +2198,15 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             "backend_attempt",
+                            backend_url=attempts.url,
                             attempt=attempt,
                             timeout=ADAPTER_TIMEOUT,
                             streaming=True,
                         )
                         t0 = time.time()
-                        resp = urllib.request.urlopen(req, context=SSL_CTX, timeout=ADAPTER_TIMEOUT)
+                        opening = True
+                        resp = attempts.open(out_body)
+                        opening = False
                         _dr(
                             req_id,
                             f"[FETCH] (stream) Заголовки получены за {time.time() - t0:.1f}s, status={resp.status}",
@@ -2146,6 +2215,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             "backend_result",
+                            backend_url=attempts.url,
                             attempt=attempt,
                             ok=True,
                             status=resp.status,
@@ -2167,7 +2237,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             # v0.9.1: для [USAGE_WARN] в .err — полный запрос
                             # и URL бэкенда (нужны, если usage не вернётся).
                             out_body=out_body,
-                            backend_url=backend_url,
+                            backend_url=attempts.url,
                         )
                         # usage — usage-блок последнего SSE-чанка (или {}):
                         # считаем токены только из реального usage, эвристика
@@ -2181,7 +2251,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             req_id,
                             "request_end",
                             http_status=200,
-                            retries_used=attempt - 1,
+                            retries_used=attempts.retries_used,
                             total_elapsed_ms=int((time.time() - req_t0) * 1000),
                             streamed=True,
                         )
@@ -2203,6 +2273,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             "backend_result",
+                            backend_url=attempts.url,
                             attempt=attempt,
                             ok=False,
                             status=e.code,
@@ -2220,57 +2291,63 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         ):
                             reasoning_bumps += 1
                             out_body = json.dumps(openai_body, ensure_ascii=False).encode()
-                            req.data = out_body
                             continue
                         if e.code not in (429, 502, 503, 504):
                             break
-                        if attempt < ADAPTER_RETRY:
+                        if attempt == ADAPTER_RETRY:
+                            attempts.advance = True
+                        else:
                             delay = 2**attempt
                             _dr(req_id, f"[RETRY] Waiting {delay}s...")
                             time.sleep(delay)
 
-                    except TimeoutError as e:
-                        _dr(
-                            req_id,
-                            f"[TIMEOUT] Attempt {attempt}/{ADAPTER_RETRY} timed out after {ADAPTER_TIMEOUT}s",
-                        )
-                        _trace(
-                            session_id,
-                            req_id,
-                            "backend_result",
-                            attempt=attempt,
-                            ok=False,
-                            status="timeout",
-                            error=str(e),
-                        )
-                        last_error = ("timeout", str(e))
-                        if attempt < ADAPTER_RETRY:
-                            delay = 2**attempt
-                            _dr(req_id, f"[RETRY] Waiting {delay}s before next attempt...")
-                            time.sleep(delay)
-
-                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
-                        # Клиент отвалился сам (по своим причинам, не по нашей
-                        # вине) прямо во время стрима -- как и в _send_json,
-                        # это не ошибка адаптера и логировать полный traceback
-                        # не нужно.
-                        _dr(
-                            req_id,
-                            f"[CLIENT_GONE] {type(e).__name__} while streaming: client disconnected",
-                        )
-                        _trace(
-                            session_id,
-                            req_id,
-                            "request_end",
-                            http_status=None,
-                            retries_used=attempt - 1,
-                            total_elapsed_ms=int((time.time() - req_t0) * 1000),
-                            streamed=True,
-                            client_gone=True,
-                        )
-                        return
-
                     except Exception as e:
+                        if (
+                            isinstance(
+                                e, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+                            )
+                            and not opening
+                        ):
+                            # Клиент отвалился сам (по своим причинам, не по нашей
+                            # вине) прямо во время стрима -- как и в _send_json,
+                            # это не ошибка адаптера и логировать полный traceback
+                            # не нужно.
+                            _dr(
+                                req_id,
+                                f"[CLIENT_GONE] {type(e).__name__} while streaming: client disconnected",
+                            )
+                            _trace(
+                                session_id,
+                                req_id,
+                                "request_end",
+                                http_status=None,
+                                retries_used=attempts.retries_used,
+                                total_elapsed_ms=int((time.time() - req_t0) * 1000),
+                                streamed=True,
+                                client_gone=True,
+                            )
+                            return
+                        if isinstance(e, TimeoutError) and not started:
+                            _dr(
+                                req_id,
+                                f"[TIMEOUT] Attempt {attempt}/{ADAPTER_RETRY} timed out after {ADAPTER_TIMEOUT}s",
+                            )
+                            _trace(
+                                session_id,
+                                req_id,
+                                "backend_result",
+                                backend_url=attempts.url,
+                                attempt=attempt,
+                                ok=False,
+                                status="timeout",
+                                error=str(e),
+                            )
+                            last_error = ("timeout", str(e))
+                            if not attempts.advance and attempt < ADAPTER_RETRY:
+                                delay = 2**attempt
+                                _dr(req_id, f"[RETRY] Waiting {delay}s before next attempt...")
+                                time.sleep(delay)
+                            continue
                         _dr(
                             req_id,
                             f"[FETCH_ERR] Attempt {attempt}/{ADAPTER_RETRY}: {type(e).__name__}: {e}",
@@ -2279,6 +2356,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                             session_id,
                             req_id,
                             "backend_result",
+                            backend_url=attempts.url,
                             attempt=attempt,
                             ok=False,
                             status="error",
@@ -2308,7 +2386,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                 req_id,
                                 "request_end",
                                 http_status=200,
-                                retries_used=attempt - 1,
+                                retries_used=attempts.retries_used,
                                 total_elapsed_ms=int((time.time() - req_t0) * 1000),
                                 streamed=True,
                                 failed_mid_stream=True,
@@ -2319,14 +2397,14 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                                 session_id,
                                 req_id,
                                 final_status=200,
-                                backend_url=backend_url,
+                                backend_url=attempts.url,
                                 model=model,
                                 out_body=out_body,
                                 err_body=f"mid-stream abort: {type(e).__name__}: {e}",
                             )
                             session_registry.record_error(getattr(_req_ctx, "session_key", None))
                             return
-                        if attempt < ADAPTER_RETRY:
+                        if not attempts.advance and attempt < ADAPTER_RETRY:
                             delay = 2**attempt
                             _dr(req_id, f"[RETRY] Waiting {delay}s...")
                             time.sleep(delay)
@@ -2337,11 +2415,10 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                 if last_error and not started:
                     code, msg = last_error
                     if code == "timeout":
-                        _dr(
-                            req_id, f"[FAIL] All {ADAPTER_RETRY} attempts timed out. Returning 504."
-                        )
+                        _dr(req_id, "[FAIL] Last attempt timed out. Returning 504.")
                         self._send_json(
-                            504, {"error": f"Gateway timeout after {ADAPTER_RETRY} attempts: {msg}"}
+                            504,
+                            {"error": f"Gateway timeout after {attempts.total} attempts: {msg}"},
                         )
                         final_status = 504
                     elif isinstance(code, int):
@@ -2349,10 +2426,12 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         self._send_json(code, {"error": f"Backend error: {msg}"})
                         final_status = code
                     else:
-                        _dr(req_id, f"[FAIL] Returning 502 after {ADAPTER_RETRY} attempts.")
+                        _dr(req_id, f"[FAIL] Returning 502 after {attempts.total} attempts.")
                         self._send_json(
                             502,
-                            {"error": f"Backend unavailable after {ADAPTER_RETRY} attempts: {msg}"},
+                            {
+                                "error": f"Backend unavailable after {attempts.total} attempts: {msg}"
+                            },
                         )
                         final_status = 502
                     _trace(
@@ -2360,7 +2439,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         req_id,
                         "request_end",
                         http_status=final_status,
-                        retries_used=ADAPTER_RETRY,
+                        retries_used=attempts.total,
                         total_elapsed_ms=int((time.time() - req_t0) * 1000),
                         failed=True,
                         streamed=True,
@@ -2373,7 +2452,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         session_id,
                         req_id,
                         final_status=final_status,
-                        backend_url=backend_url,
+                        backend_url=attempts.url,
                         model=model,
                         out_body=out_body,
                         err_body=msg,
@@ -2390,8 +2469,9 @@ class Adapter(http.server.BaseHTTPRequestHandler):
             # (v0.9.9), отдельный от ADAPTER_RETRY (без аннотации — переменная
             # уже объявлена в стрим-ветке выше, повторная была бы no-redef).
             reasoning_bumps = 0
-            for attempt in range(1, ADAPTER_RETRY + 1):
+            for attempt in attempts:
                 try:
+                    _dr(req_id, f"[BACKEND_URL] {attempts.url}")
                     _dr(
                         req_id,
                         f"[FETCH] Attempt {attempt}/{ADAPTER_RETRY}, timeout={ADAPTER_TIMEOUT}s",
@@ -2400,11 +2480,12 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         session_id,
                         req_id,
                         "backend_attempt",
+                        backend_url=attempts.url,
                         attempt=attempt,
                         timeout=ADAPTER_TIMEOUT,
                     )
                     t0 = time.time()
-                    resp = urllib.request.urlopen(req, context=SSL_CTX, timeout=ADAPTER_TIMEOUT)
+                    resp = attempts.open(out_body)
                     raw = resp.read()
                     elapsed = time.time() - t0
                     _dr(
@@ -2420,6 +2501,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         session_id,
                         req_id,
                         "backend_result",
+                        backend_url=attempts.url,
                         attempt=attempt,
                         ok=True,
                         status=resp.status,
@@ -2452,7 +2534,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         req_id,
                         "request_end",
                         http_status=200,
-                        retries_used=attempt - 1,
+                        retries_used=attempts.retries_used,
                         total_elapsed_ms=int((time.time() - req_t0) * 1000),
                     )
                     return  # Успех -- выходим
@@ -2468,6 +2550,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         session_id,
                         req_id,
                         "backend_result",
+                        backend_url=attempts.url,
                         attempt=attempt,
                         ok=False,
                         status=e.code,
@@ -2483,12 +2566,13 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                     ):
                         reasoning_bumps += 1
                         out_body = json.dumps(openai_body, ensure_ascii=False).encode()
-                        req.data = out_body
                         continue
                     # HTTP-ошибки (4xx) retry не делаем, кроме 429/503/504
                     if e.code not in (429, 502, 503, 504):
                         break
-                    if attempt < ADAPTER_RETRY:
+                    if attempt == ADAPTER_RETRY:
+                        attempts.advance = True
+                    else:
                         delay = 2**attempt
                         _dr(req_id, f"[RETRY] Waiting {delay}s...")
                         time.sleep(delay)
@@ -2502,13 +2586,14 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         session_id,
                         req_id,
                         "backend_result",
+                        backend_url=attempts.url,
                         attempt=attempt,
                         ok=False,
                         status="timeout",
                         error=str(e),
                     )
                     last_error = ("timeout", str(e))
-                    if attempt < ADAPTER_RETRY:
+                    if not attempts.advance and attempt < ADAPTER_RETRY:
                         delay = 2**attempt
                         _dr(req_id, f"[RETRY] Waiting {delay}s before next attempt...")
                         time.sleep(delay)
@@ -2522,13 +2607,14 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                         session_id,
                         req_id,
                         "backend_result",
+                        backend_url=attempts.url,
                         attempt=attempt,
                         ok=False,
                         status="error",
                         error=f"{type(e).__name__}: {e}",
                     )
                     last_error = ("error", str(e))
-                    if attempt < ADAPTER_RETRY:
+                    if not attempts.advance and attempt < ADAPTER_RETRY:
                         delay = 2**attempt
                         _dr(req_id, f"[RETRY] Waiting {delay}s...")
                         time.sleep(delay)
@@ -2540,9 +2626,9 @@ class Adapter(http.server.BaseHTTPRequestHandler):
             if last_error:
                 code, msg = last_error
                 if code == "timeout":
-                    _dr(req_id, f"[FAIL] All {ADAPTER_RETRY} attempts timed out. Returning 504.")
+                    _dr(req_id, "[FAIL] Last attempt timed out. Returning 504.")
                     self._send_json(
-                        504, {"error": f"Gateway timeout after {ADAPTER_RETRY} attempts: {msg}"}
+                        504, {"error": f"Gateway timeout after {attempts.total} attempts: {msg}"}
                     )
                     final_status = 504
                 elif isinstance(code, int):
@@ -2557,20 +2643,20 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                     # final_status = code после elif), а в trace уходил
                     # строковый маркер вместо кода -- теперь честно отдаём
                     # 502, как в соседней ветке else.
-                    _dr(req_id, f"[FAIL] Returning 502 after {ADAPTER_RETRY} attempts.")
+                    _dr(req_id, f"[FAIL] Returning 502 after {attempts.total} attempts.")
                     self._send_json(
                         502,
-                        {"error": f"Backend unavailable after {ADAPTER_RETRY} attempts: {msg}"},
+                        {"error": f"Backend unavailable after {attempts.total} attempts: {msg}"},
                     )
                     final_status = 502
             else:
                 # last_error пуст (недостижимый fallback после исчерпания
                 # цикла без исключения) — msg для .err-файла задаём тем же
                 # текстом, что уходит клиенту.
-                msg = f"Backend unavailable after {ADAPTER_RETRY} attempts"
-                _dr(req_id, f"[FAIL] Returning 502 after {ADAPTER_RETRY} attempts.")
+                msg = f"Backend unavailable after {attempts.total} attempts"
+                _dr(req_id, f"[FAIL] Returning 502 after {attempts.total} attempts.")
                 self._send_json(
-                    502, {"error": f"Backend unavailable after {ADAPTER_RETRY} attempts: {msg}"}
+                    502, {"error": f"Backend unavailable after {attempts.total} attempts: {msg}"}
                 )
                 final_status = 502
             _trace(
@@ -2578,7 +2664,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                 req_id,
                 "request_end",
                 http_status=final_status,
-                retries_used=ADAPTER_RETRY,
+                retries_used=attempts.total,
                 total_elapsed_ms=int((time.time() - req_t0) * 1000),
                 failed=True,
             )
@@ -2590,7 +2676,7 @@ class Adapter(http.server.BaseHTTPRequestHandler):
                 session_id,
                 req_id,
                 final_status=final_status,
-                backend_url=backend_url,
+                backend_url=attempts.url,
                 model=model,
                 out_body=out_body,
                 err_body=msg,

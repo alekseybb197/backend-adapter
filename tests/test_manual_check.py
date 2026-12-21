@@ -186,18 +186,15 @@ def _adapter_env(yaml_path: str, tariffs_path: str, proxy_port: int,
 def _usage_cost_cell(page: str, row: int = 0) -> str | None:
     """Текст ячейки Cost строки usage-row-<row> статус-страницы.
 
-    Ячейка Cost не несёт class/data-атрибута (рендерится как 6-й <td>
-    строки: Модель|Бэкенд|Вызовов|Input|Output|Cost|Действия — колонка
-    Endpoints удалена в v0.9.9, индекс Cost не сместился) — берём ячейку
-    по позиции внутри <tr id="usage-row-N">. None — строки с таким номером
-    на странице нет."""
+    Cost — седьмая ячейка строки после колонки «Последний адрес».
+    None — строки с таким номером на странице нет."""
     m = re.search(rf'<tr id="usage-row-{row}">(.*?)</tr>', page, re.S)
     if not m:
         return None
     cells = re.findall(r"<td[^>]*>(.*?)</td>", m.group(1), re.S)
-    if len(cells) < 6:
+    if len(cells) < 7:
         return None
-    return re.sub(r"<[^>]+>", "", cells[5]).strip()
+    return re.sub(r"<[^>]+>", "", cells[6]).strip()
 
 
 # ---------------------------------------------------------------------------

@@ -228,8 +228,8 @@ class TestAdapterYamlAgreesWithRuntime:
 
         parsed = config._parse_backend_yaml(str(tmp_path / "adapter.yaml"))
         assert parsed == [
-            {"name": "first", "base": "https://a.example.com", "key": "KEY_A"},
-            {"name": "second", "base": "https://b.example.com", "key": "KEY_B"},
+            {"name": "first", "base": "https://a.example.com", "bases": ["https://a.example.com"], "key": "KEY_A"},
+            {"name": "second", "base": "https://b.example.com", "bases": ["https://b.example.com"], "key": "KEY_B"},
         ]
 
 
@@ -251,3 +251,9 @@ class TestNeverRaises:
         monkeypatch.setenv("ADAPTER_PROXY_PORT", "abc")
         monkeypatch.setenv("ADAPTER_DEBUG_ENABLE", "offf")
         assert env_check.run_check(str(tmp_path)) == 1  # без исключения
+
+
+@pytest.mark.parametrize("base, expected", [("[http://a, https://b]", 0), ("[]", 1), ("[http://a, '']", 1), ("[http://a, {}]", 1)])
+def test_check_backend_base_list(tmp_path, clean_adapter_env, base, expected):
+    _valid_yaml(tmp_path, body=f"backend: [{{name: demo, base: {base}, key: K}}]\n")
+    assert env_check.run_check(str(tmp_path)) == expected
