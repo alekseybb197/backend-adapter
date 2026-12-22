@@ -365,8 +365,8 @@ backend:
         result = config._parse_backend_yaml(str(yaml_file))
 
         assert result == [
-            {"name": "first", "base": "https://a.example.com", "key": "token-a"},
-            {"name": "second", "base": "https://b.example.com", "key": "token-b"},
+            {"name": "first", "base": "https://a.example.com", "bases": ["https://a.example.com"], "key": "token-a"},
+            {"name": "second", "base": "https://b.example.com", "bases": ["https://b.example.com"], "key": "token-b"},
         ]
 
     def test_flow_style(self, tmp_path, monkeypatch):
@@ -379,7 +379,7 @@ backend:
         from backend_adapter import config
         monkeypatch.setenv("KEY1", "val")
         result = config._parse_backend_yaml(str(yaml_file))
-        assert result == [{"name": "home", "base": "http://localhost:8002", "key": "val"}]
+        assert result == [{"name": "home", "base": "http://localhost:8002", "bases": ["http://localhost:8002"], "key": "val"}]
 
     def test_scalars_stay_strings(self, tmp_path, monkeypatch):
         """BaseLoader: yes/0123 не превращаются в True/123 — имя бэкенда
@@ -1638,3 +1638,48 @@ class TestDataRootLayout:
         # быть и другие снятые переменные (ADAPTER_DEBUG_PARTS), каждая из
         # которых честно печатает свою подсказку.
         assert "ADAPTER_DEBUG_LOGPATH" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("error", [ConnectionRefusedError, TimeoutError, None])
+def test_backend_base_list_probe(tmp_path, error):
+    from urllib.error import HTTPError
+
+    _reload_config()
+    from backend_adapter import config
+
+    path = tmp_path / "adapter.yaml"
+    path.write_text("backend: [{name: demo, base: [http://main, http://reserve], key: K}]\n")
+    config.ADAPTER_BACKEND_CONFIG = str(path)
+    responses = [error("down"), [{"id": "m"}]] if error else [
+        HTTPError("http://main/v1/models", 401, "denied", {}, None)
+    ]
+    with mock.patch.object(config, "_fetch_models", side_effect=responses) as fetch:
+        if not error:
+            with pytest.raises(SystemExit):
+                config._init_multi_backends(str(path))
+            assert config.active_base("demo") is None
+            assert fetch.call_count == 1
+            return
+        config._init_multi_backends(str(path))
+        assert config._BACKENDS[0]["base"] == "http://main"
+        assert config.backend_bases(config._BACKENDS[0]) == ["http://main", "http://reserve"]
+        assert config.active_base("demo") == "http://reserve"
+        fetch.reset_mock(side_effect=True)
+        fetch.side_effect = responses
+        assert config.refresh_models(timeout=1)["ok"]
+        assert fetch.call_args_list == [mock.call("http://main", "K", timeout=1),
+                                        mock.call("http://reserve", "K", timeout=1)]
+    path.write_text("backend: [{name: other, base: http://other, key: K}]\n")
+    config.reload_backend_config()
+    assert config.active_base("demo") is None
+
+
+@pytest.mark.parametrize("value", ["[]", "[http://good, '']", "[http://good, file://bad]", "[http://good, {}]"])
+def test_backend_base_list_rejects_entire_entry(tmp_path, capsys, value):
+    _reload_config()
+    from backend_adapter import config
+
+    path = tmp_path / "adapter.yaml"
+    path.write_text(f"backend: [{{name: demo, base: {value}, key: K}}]\n")
+    assert config._parse_backend_yaml(str(path)) is None
+    assert "base" in capsys.readouterr().out

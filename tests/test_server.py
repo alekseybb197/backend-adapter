@@ -7,6 +7,8 @@ import threading
 import time
 from unittest import mock
 
+import pytest
+
 
 def _send_http(host, port, method, path, body=None, headers=None, timeout=3):
     """Send HTTP request and return decoded response."""
@@ -2301,3 +2303,75 @@ class TestLogGatePerSession(ServerSetupMixin):
             finally:
                 server.shutdown()
         assert self._parts_files(tmp_path) == []
+
+
+class TestBackendBaseFailover(ServerSetupMixin):
+    @pytest.mark.parametrize("path", ["/v1/messages", "/v1/responses", "/v1/chat/completions"])
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("failure", ["transport", "http", "denied", "midstream"])
+    def test_base_failover(self, fake_backend, monkeypatch, path, stream, failure):
+        import io
+        from urllib.error import HTTPError
+        from backend_adapter import config, server as server_mod
+
+        if failure == "midstream" and not stream:
+            pytest.skip("Обрыв SSE проверяется только для потока")
+        for name in ("MESSAGES", "RESPONSES", "COMPLETIONS"):
+            monkeypatch.setattr(config, f"ADAPTER_{name}_TARGET", "completions")
+        monkeypatch.setattr(server_mod, "ADAPTER_RETRY", 2)
+        fake_backend.completions_response = {
+            "id": "chat1", "model": "test-model",
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        }
+        if stream:
+            fake_backend.sse_lines = [
+                'data: {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}\n\n',
+                "data: [DONE]\n\n",
+            ]
+        with fake_backend:
+            server = self._setup_adapter(fake_backend)
+            try:
+                cfg = config._DEFAULT_BACKEND
+                first = "http://primary.invalid"
+                cfg.update(base=first, bases=[first, fake_backend.base_url])
+                urlopen = server_mod.urllib.request.urlopen
+                def open_url(req, **kwargs):
+                    if req.full_url.startswith(first) and failure != "midstream":
+                        if failure == "transport":
+                            raise ConnectionResetError("before headers")
+                        code = 503 if failure == "http" else 401
+                        raise HTTPError(req.full_url, code, "test", {}, io.BytesIO(b"denied"))
+                    if failure == "midstream":
+                        return mock.Mock(status=200)
+                    return urlopen(req, **kwargs)
+
+                def abort(*args, **kwargs):
+                    raise TimeoutError("SSE timed out")
+
+                for name in ("relay_sse", "stream_openai_to_anthropic", "stream_openai_completions_to_responses"):
+                    if failure == "midstream":
+                        monkeypatch.setattr(server_mod, name, abort)
+                with (mock.patch.object(server_mod.urllib.request, "urlopen", side_effect=open_url) as opened,
+                      mock.patch.object(server_mod.time, "sleep") as sleep,
+                      mock.patch.object(server_mod, "_trace") as trace):
+                    reply = _send_http("127.0.0.1", server.port, "POST", path, body={
+                        "model": "test-model", "stream": stream, "max_tokens": 100,
+                        "input": "Hi", "messages": [{"role": "user", "content": "Hi"}],
+                    })
+                upstream = "/v1/chat/completions"
+                urls = [call.args[0].full_url for call in opened.call_args_list]
+                expected = [first + upstream] * (2 if failure == "http" else 1)
+                if failure in ("http", "transport"):
+                    expected.append(fake_backend.base_url + upstream)
+                assert urls == expected
+                assert sleep.call_args_list == ([mock.call(2)] if failure == "http" else [])
+                assert reply["status"] == (401 if failure == "denied" else 200)
+                assert config.active_base("test") == expected[-1].removesuffix(upstream)
+                assert [c.kwargs["backend_url"] for c in trace.call_args_list
+                        if c.args[2] == "backend_attempt"] == expected
+                if failure == "midstream":
+                    assert "SSE timed out" in reply["body"]
+            finally:
+                server.shutdown()
+                server.server_close()
+                server_mod.urllib.request.urlopen = server_mod._orig_urlopen

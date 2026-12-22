@@ -160,9 +160,10 @@ def _check_adapter_yaml(out: TextIO, path: str) -> int:
             print(f"[ERROR] {path}: запись backend[{i}] не является словарём.", file=out)
             errors += 1
             continue
-        # Заполненное поле — непустая строка; вложенный словарь/список вместо
-        # скаляра считается пустым, как и в рантайме.
-        missing = [k for k in ("name", "base", "key") if not _filled(entry.get(k))]
+        base = entry.get("base")
+        missing = [k for k in ("name", "key") if not _filled(entry.get(k))]
+        if not (_filled(base) or isinstance(base, list) and base and all(map(_filled, base))):
+            missing.append("base")
         if missing:
             label = entry.get("name") or f"#{i}"
             print(

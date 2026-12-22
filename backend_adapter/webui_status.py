@@ -121,6 +121,8 @@ def _collect_endpoints() -> list[dict]:
                 {
                     "name": b["name"],
                     "base": b["base"],
+                    "bases": config.backend_bases(b),
+                    "active_base": config.active_base(b["name"]),
                     "key": b["key"],
                     "models": sorted(
                         mid
@@ -144,6 +146,8 @@ def _collect_endpoints() -> list[dict]:
                 {
                     "name": b["name"],
                     "base": b["base"],
+                    "bases": config.backend_bases(b),
+                    "active_base": config.active_base(b["name"]),
                     "key": b["key"],
                     "models": [],
                 }
@@ -340,7 +344,7 @@ def _usage_rows_html(rows: list[dict]) -> str:
     """HTML строк таблицы Models in use (по строке на модель).
 
     ``rows`` — model_usage.usage_snapshot() (порядок первого обращения).
-    Колонки: Модель | Бэкенд | Вызовов | Input | Output | Cost | Actions.
+    Колонки: Модель | Бэкенд | Последний адрес | Вызовов | Input | Output | Cost | Actions.
     input_tokens/output_tokens — токены из usage-блоков ответов бэкенда (см.
     _fmt_tokens); поля отсутствуют у мигрировавших/старых сидов → 0.
     Колонка Cost — стоимость накопленных токенов по тарифу модели на момент
@@ -360,6 +364,7 @@ def _usage_rows_html(rows: list[dict]) -> str:
             f'<tr id="usage-row-{i}">'
             f"<td>{html.escape(str(r['model']))}</td>"
             f"<td>{html.escape(str(r['backend']))}</td>"
+            f"<td>{html.escape(config.active_base(r['backend']) or '—')}</td>"
             f'<td data-calls="{calls}">{calls}</td>'
             f'<td data-input="{input_tokens}">{_compact_number(input_tokens)}</td>'
             f'<td data-output="{output_tokens}">{_compact_number(output_tokens)}</td>'
@@ -369,7 +374,7 @@ def _usage_rows_html(rows: list[dict]) -> str:
         )
     if not body:
         body.append(
-            '<tr><td colspan="7" style="color:#888">пока нет данных — '
+            '<tr><td colspan="8" style="color:#888">пока нет данных — '
             "таблица заполняется при первых запросах к моделям</td></tr>"
         )
     return "".join(body)
@@ -447,10 +452,16 @@ def _render_status_page(
             )
             models_cell = _models_html(ep["models"], ep["status"])
 
+        urls = []
+        for base in ep["bases"]:
+            code = f"<code>{html.escape(base)}</code>"
+            if len(ep["bases"]) > 1 and base == ep["active_base"]:
+                code = f"<strong>{code}</strong>"
+            urls.append(code)
         rows.append(f"""
       <tr>
         <td>{html.escape(ep["name"])}</td>
-        <td><code>{html.escape(ep["base"])}</code></td>
+        <td>{"<br>".join(urls)}</td>
         <td>{status_cell}</td>
         <td>{models_cell}</td>
       </tr>""")
@@ -567,14 +578,7 @@ def _render_status_page(
         for (var i = 0; i < trs.length; i++) {{
           var row = rows[i];
           var cells = trs[i].getElementsByTagName("td");
-          // Колонки: 0 Модель, 1 Бэкенд, 2 Вызовов, 3 Input, 4 Output,
-          // 5 Cost, 6 Actions.
-          // 5 Cost (cost_html — готовый HTML с сервера: токены × тариф
-          // на текущий момент; пересчитывается в каждом снимке).
-          // Счётчики (2-4) — текст через textContent. Cost (5) — HTML с
-          // сервера (_cost_cell_html: серая «—» — <span style="color:#aaa">
-          // —</span>, суммы — plain text): ставить его надо через innerHTML,
-          // иначе textContent показывает разметку буквально.
+          // Адрес и счётчики — текст; Cost — HTML с сервера.
           var set = function (idx, val) {{
             if (cells[idx] && String(cells[idx].textContent) !== String(val)) {{
               cells[idx].textContent = val;
@@ -585,10 +589,11 @@ def _render_status_page(
               cells[idx].innerHTML = html;
             }}
           }};
-          set(2, row["calls"]);
-          set(3, compact_fmt(row["input_tokens"]));
-          set(4, compact_fmt(row["output_tokens"]));
-          setHtml(5, row["cost_html"]);
+          set(2, row["active_base"] || "—");
+          set(3, row["calls"]);
+          set(4, compact_fmt(row["input_tokens"]));
+          set(5, compact_fmt(row["output_tokens"]));
+          setHtml(6, row["cost_html"]);
         }}
         setTimeout(usage_poll, 5000);
       }})
@@ -649,7 +654,7 @@ def _render_status_page(
 {footer}
 <h3 style="margin-top:24px">Models in use</h3>
 <table>
-  <tr><th>Модель</th><th>Бэкенд</th><th>Вызовов</th><th>Input</th><th>Output</th><th>Cost</th><th>Actions</th></tr>
+  <tr><th>Модель</th><th>Бэкенд</th><th>Последний адрес</th><th>Вызовов</th><th>Input</th><th>Output</th><th>Cost</th><th>Actions</th></tr>
   {_usage_rows_html(model_usage.usage_snapshot())}
 </table>
 <p style="color:#888;margin-top:12px;font-size:13px">
@@ -857,6 +862,7 @@ class UsageSnapshotEndpoint(webserver.Endpoint):
     def GET(self, handler, remainder: str):
         rows = model_usage.usage_snapshot()
         for r in rows:
+            r["active_base"] = config.active_base(r["backend"])
             r["cost_html"] = _cost_cell_html(r)
         body = json.dumps(rows).encode("utf-8")
         handler._write(200, "application/json; charset=utf-8", body)

@@ -4,6 +4,7 @@ backend model polling, YAML parser, SSL context, utility functions.
 This is the heaviest module (root of the dependency DAG).
 """
 
+import http.client
 import json
 import os
 import re
@@ -616,7 +617,7 @@ ADAPTER_SESSION_HEADER = (
 ADAPTER_MODELS_TARIFFS = os.environ.get("ADAPTER_MODELS_TARIFFS", "")
 
 # Глобальные структуры конфигурации бэкендов (единственный режим — YAML).
-# _BACKENDS — список [{name, base, key}, …]
+# _BACKENDS — список [{name, base, bases, key}, …]
 # _BACKEND_BY_NAME — name → config
 # _MODEL_TO_BACKEND — model_id → (backend_name, backend_config)
 # _DEFAULT_BACKEND — первый бэкенд в списке (fallback)
@@ -624,6 +625,21 @@ _BACKENDS: list[dict] = []
 _BACKEND_BY_NAME: dict[str, dict] = {}
 _MODEL_TO_BACKEND: dict[str, tuple] = {}
 _DEFAULT_BACKEND: dict | None = None
+_ACTIVE_BASE: dict[str, str] = {}
+
+
+def backend_bases(cfg: dict) -> list[str]:
+    return cfg.get("bases") or [cfg["base"]]
+
+
+def set_active_base(name: str, base: str) -> None:
+    _ACTIVE_BASE[name] = base
+
+
+def active_base(name: str) -> str | None:
+    return _ACTIVE_BASE.get(name)
+
+
 # ===================================================
 
 
@@ -680,7 +696,7 @@ def _parse_backend_yaml(path: str) -> list[dict] | None:
     только со строки ``- name:``, и запись с другим первым ключом молча
     склеивалась с предыдущей (токен одного бэкенда уходил на адрес другого).
 
-    Возвращает список dict: {name, base, key} или None при ошибке."""
+    Возвращает {name, base, bases, key}: base — первый URL, bases — все URL."""
     try:
         with open(path, encoding="utf-8") as f:
             data = yaml.load(f, Loader=yaml.BaseLoader)  # noqa: S506 — BaseLoader безопасен
@@ -710,10 +726,10 @@ def _parse_backend_yaml(path: str) -> list[dict] | None:
         block: dict = {}
         for field in _BACKEND_FIELDS:
             value = entry.get(field)
-            # Вложенный словарь/список вместо скаляра — поле считается
-            # незаполненным (ниже запись уйдёт в [WARN] с именем поля).
             if isinstance(value, str) and value.strip():
                 block[field] = value.strip()
+            elif field == "base" and isinstance(value, list) and value:
+                block[field] = value
         blocks.append(block)
 
     # Валидация + раскрытие переменных окружения в поле key
@@ -729,14 +745,27 @@ def _parse_backend_yaml(path: str) -> list[dict] | None:
                 f"пропущена — не хватает поля: {', '.join(missing)}"
             )
             continue
-        # base обязан быть http(s)-URL: опечатка (забытая схема, file://)
-        # иначе всплывёт лишь сетевым исключением при первой пробе бэкенда.
-        if not _is_http_url(b["base"]):
+        raw_bases = b["base"]
+        bases = [raw_bases] if isinstance(raw_bases, str) else raw_bases
+        invalid = next(
+            (
+                i
+                for i, url in enumerate(bases, 1)
+                if not isinstance(url, str) or not _is_http_url(url)
+            ),
+            None,
+        )
+        if invalid is not None:
+            label = f"элемент base №{invalid}" if isinstance(raw_bases, list) else "base"
+            # Сохраняем значение в диагностике старого скалярного формата.
+            if isinstance(raw_bases, str):
+                label += f" {raw_bases!r}"
             print(
-                f"[WARN] adapter.yaml: бэкенд {b['name']!r} пропущен — base "
-                f"{b['base']!r} не является http(s)-URL"
+                f"[WARN] adapter.yaml: бэкенд {b['name']!r} пропущен — {label} не является http(s)-URL"
             )
             continue
+        b["bases"] = [url.strip() for url in bases]
+        b["base"] = b["bases"][0]
         # key из YAML — имя переменной окружения (например "ADAPTER_HOME_KEY");
         # заменяем на реальное значение. Если переменная не задана — оставляем
         # строку как есть (будет ошибка при использовании, но конфиг валиден).
@@ -815,6 +844,31 @@ def _fetch_models(base: str, key: str, timeout: float | None = None) -> list[dic
     return data.get("data", [])
 
 
+def _probe_backend(b: dict, *, startup: bool = False, timeout: float | None = None) -> list[dict]:
+    name = b["name"]
+    bases = backend_bases(b)
+    for i, base in enumerate(bases):
+        if startup:
+            print(f"[INIT] Probing backend '{name}' at {base} ...")
+        try:
+            models = (
+                _fetch_models(base, b["key"])
+                if startup
+                else _fetch_models(base, b["key"], timeout=timeout)
+            )
+        except urllib.error.HTTPError:
+            raise
+        except (OSError, http.client.RemoteDisconnected, http.client.IncompleteRead):
+            if i == len(bases) - 1:
+                raise
+            continue
+        set_active_base(name, base)
+        if startup:
+            print(f"[INIT] Backend '{name}' at {base}: ok ({len(models)} models)")
+        return models
+    raise AssertionError("Список адресов бэкенда пуст")
+
+
 def _write_models_snapshot(
     bname: str,
     bmodels: list[dict] | None,
@@ -878,18 +932,14 @@ def _init_multi_backends(config_path: str) -> None:
     # 1) Собрать все модели: (model_dict_copy, backend_config)
     all_models: list[tuple[dict, dict]] = []
     for b in blocks:
-        name, base = b["name"], b["base"]
-        # Начало/завершение проверки КАЖДОГО бэкенда из настроек — в лог
-        # (при старте адаптера; фоновая проверка WEBUI логируется своими
-        # [REFRESH]-строками, см. refresh_models).
-        print(f"[INIT] Probing backend '{name}' at {base} ...")
+        name = b["name"]
         try:
-            bmodels = _fetch_models(base, b["key"])
+            bmodels = _probe_backend(b, startup=True)
         except Exception as e:
-            print(f"[WARN] Failed to probe backend '{name}' at {base}: {e}")
+            addresses = ", ".join(backend_bases(b))
+            print(f"[WARN] Failed to probe backend '{name}' at {addresses}: {e}")
             _write_models_snapshot(name, None, error=str(e))
             continue
-        print(f"[INIT] Backend '{name}' at {base}: ok ({len(bmodels)} models)")
         # JSON-дамп результата стартовой проверки (v0.9.0) — пишется при
         # каждом init, перезаписывая файл целиком.
         _write_models_snapshot(name, bmodels)
@@ -980,6 +1030,8 @@ def reload_backend_config() -> list[dict] | None:
     _BACKEND_BY_NAME.clear()
     _BACKEND_BY_NAME.update({b["name"]: b for b in blocks})
     _DEFAULT_BACKEND = blocks[0]
+    for name in _ACTIVE_BASE.copy().keys() - _BACKEND_BY_NAME.keys():
+        _ACTIVE_BASE.pop(name, None)
     print(f"[BACKEND_CONFIG] Reloaded {len(blocks)} backend(s) from {ADAPTER_BACKEND_CONFIG}")
     return blocks
 
@@ -1037,8 +1089,10 @@ def refresh_models(timeout: float | None = None) -> dict:
     for b in backends:
         bname = b["name"]
         try:
-            bmodels = _fetch_models(b["base"], b["key"], timeout=timeout)
+            bmodels = _probe_backend(b, timeout=timeout)
         except Exception as e:
+            addresses = ", ".join(backend_bases(b))
+            print(f"[WARN] Failed to probe backend '{bname}' at {addresses}: {e}")
             errors[bname] = str(e)
             # JSON-дамп результата проверки упавшего бэкенда (v0.9.0).
             _write_models_snapshot(bname, None, error=str(e))

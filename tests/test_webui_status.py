@@ -430,6 +430,21 @@ class TestUsageSection:
             "first_seen": "10:00:00",
         }
 
+    def test_backend_base_list_and_last_address(self):
+        config, ws = _fresh_modules()
+        self._seed(config, ws, [self._row("m-a")])
+        first, reserve = "http://aaa.local", "https://reserve.local/a&b"
+        config._BACKENDS[0]["bases"] = [first, reserve]
+        config.set_active_base("AAA", reserve)
+        page = ws._render_status_page(self._ctx(), refresh=_done_job(True, 1)).decode()
+        assert "<th>Последний адрес</th>" in page
+        assert (
+            "<code>http://aaa.local</code><br>"
+            "<strong><code>https://reserve.local/a&amp;b</code></strong>"
+        ) in page
+        assert "<td>https://reserve.local/a&amp;b</td>" in page
+        assert 'set(2, row["active_base"] || "—")' in page
+
     def test_section_present_with_headers(self):
         # Заголовок секции + 7 колонок (Модель|Бэкенд|Вызовов|Input|
         # Output|Cost|Actions) — колонки Endpoints нет с v0.9.9.
@@ -512,10 +527,10 @@ class TestUsageSection:
         # _usage_rows_html: одна ячейка Cost на строку + плейсхолдер пустого.
         config, ws = _fresh_modules()
         html = ws._usage_rows_html([])
-        assert "пока нет данных" in html and 'colspan="7"' in html
+        assert "пока нет данных" in html and 'colspan="8"' in html
         html = ws._usage_rows_html([self._row("m")])
         # модель+бэкенд+вызовов+input+output+Cost+Действия = 7 ячеек
-        assert html.count("<td") == 7
+        assert html.count("<td") == 8
         assert 'id="usage-row-0"' in html
         assert 'data-calls="1"' in html
         assert "completions" not in html  # колонки Endpoints нет (v0.9.9)
@@ -552,11 +567,11 @@ class TestUsageSection:
         assert "function compact_fmt" in body
         assert 'fetch("/api/model-usage/snapshot")' in body
         assert "setTimeout(usage_poll, 5000)" in body
-        # Cost-ячейка (индекс 5) — готовый HTML с сервера (cost_html): пишется
+        # Cost-ячейка (индекс 6) — готовый HTML с сервера (cost_html): пишется
         # через setHtml/innerHTML, а НЕ textContent — иначе разметка сегой «—»
         # (<span style="color:#aaa">—</span>) видна буквально (v0.9.0, фикс)
         assert "var setHtml" in body
-        assert 'setHtml(5, row["cost_html"])' in body
+        assert 'setHtml(6, row["cost_html"])' in body
         assert "cells[idx].innerHTML" in body
         # usage_poll безусловен: есть и на странице без строк моделей
         empty = self._seed(config, ws, usage_rows=[])
@@ -588,7 +603,7 @@ class TestUsageSection:
         assert 'title="Удалить строку модели"' in body
         # обе формы — в одной ячейке <td> (открывающий td ровно один на строку)
         row_html = ws._usage_rows_html([self._row("m-reset")])
-        assert row_html.count("<td") == 7  # в т.ч. ячейка действий — одна
+        assert row_html.count("<td") == 8  # в т.ч. ячейка действий — одна
 
     def test_row_actions_escapes_special_model_name(self):
         # Имя модели со спецсимволами в обеих формах: quote(safe="") +
@@ -608,7 +623,7 @@ class TestUsageSection:
         body = self._seed(config, ws, usage_rows=[])
         assert 'form method="post" action="/api/model-usage/reset' not in body
         assert 'form method="post" action="/api/model-usage/delete' not in body
-        assert 'colspan="7"' in body
+        assert 'colspan="8"' in body
 
     def test_page_header_is_backend_adapter(self):
         # Заголовок страницы — Backend-Adapter (не [CC]-adapter); внизу —
@@ -1662,6 +1677,7 @@ class TestUsageSnapshotAPI:
         # GET /api/model-usage/snapshot → 200 application/json, тело — список
         # строк таблицы с точными счётчиками (как отдаёт usage_snapshot).
         config, ws = _fresh_modules()
+        config.set_active_base("AAA", "https://reserve.example")
         self._seed_row("m-snap", calls=7, input_tokens=1536, output_tokens=12345)
         httpd, port = _start_server(str(tmp_path))
         try:
@@ -1676,6 +1692,7 @@ class TestUsageSnapshotAPI:
             assert row["input_tokens"] == 1536
             assert row["output_tokens"] == 12345
             assert row["backend"] == "AAA"
+            assert row["active_base"] == "https://reserve.example"
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -1716,7 +1733,7 @@ class TestUsageSnapshotAPI:
     def test_snapshot_row_carries_cost_html(self, tmp_path):
         # Снимок дополняет каждую строку полем cost_html — HTML ячейки Cost
         # на ТЕКУЩИЙ момент (токены строки × тариф): JS usage_poll ставит его
-        # в ячейку Cost (индекс 5) — значение меняется синхронно со счётчиками.
+        # в ячейку Cost (индекс 6) — значение меняется синхронно со счётчиками.
         config, ws = _fresh_modules()
         # строка без тарифа → cost_html — серая «—» (как у _cost_cell_html)
         self._seed_row("m-dash", calls=1, input_tokens=1000, output_tokens=500)
